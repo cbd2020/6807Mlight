@@ -1,13 +1,17 @@
 #!/bin/bash
 # ============================================================
-# 灯光桥接 · 安装器  v1.4.1（隐私版 · launchd 常驻 · 可自动装原厂包）
-# 作用：让 6807AI状态灯MLight 识别 DeepSeek Harness（DSH，命令行/Web版）
-#       与 Claude Code 终端版的运行状态。
-# 隐私原则：DSH/Claude 原文件只读；解压解析全部在内存完成；给状态灯
+# 灯光桥接 · 安装器  v1.5（隐私版 · launchd 常驻 · 可自动装原厂包）
+# 作用：让 6807AI状态灯MLight 识别 DeepSeek Harness（DSH，命令行/Web版）、
+#       Claude Code 终端版 与 Antigravity 的运行状态。
+# 隐私原则：DSH/Claude/Antigravity 原文件只读；解压解析全部在内存完成；给状态灯
 #           的镜像里只有「无内容骨架事件」（回合开始/结束、提问/应答
 #           标记），不含任何用户文本、路径、命令、输出。
 # 适用：macOS 13+，已安装 6807AI状态灯MLight 1.2.1，已安装 node（带 zstd 支持）
 # 用法：双击本文件（或在终端里 bash 安装.command）
+# v1.5（2026-11-30）：
+#   5) 守护升级 v1.9：新增 Antigravity 侧监控（~/.gemini/antigravity*/brain/**/.system_generated/logs/transcript.jsonl），
+#      复用 ~/.mlight-dsh-mirror/_antigravity/live/session.v1.jsonl（两层目录）输出无内容骨架事件。
+#   6) 修复 macOS 27 自带 Bash 3.2 下 $VAR 紧贴中文右括号导致的 unbound variable 问题。
 # v1.4（2026-11-23）相对 v1.3 的变化：
 #   1) 守护升级 v1.8：Claude 镜像改为 <项目>/<会话>/session.v1.jsonl
 #      （MLight 的 ClaudeMonitor 只认 session.v*.jsonl 文件名，v1.7 的
@@ -75,13 +79,13 @@ if [ -z "$NODE_BIN" ] || [ ! -x "$NODE_BIN" ]; then
   exit 1
 fi
 if ! "$NODE_BIN" -e 'require("zlib").zstdDecompressSync' 2>/dev/null; then
-  err "当前 node（$NODE_BIN）不支持 zlib.zstdDecompressSync（需要 node v24 及以上）。请升级 node 后重试。"
+  err "当前 node（${NODE_BIN}）不支持 zlib.zstdDecompressSync（需要 node v24 及以上）。请升级 node 后重试。"
   exit 1
 fi
 ok "node 可用：$NODE_BIN"
 
-# ---------- 1. 生成灯光桥接.app（会话骨架守护 v1.8） ----------
-say "第1步 生成 $APP_NAME.app（会话骨架守护 v1.8，隐私版）"
+# ---------- 1. 生成灯光桥接.app（会话骨架守护 v1.9） ----------
+say "第1步 生成 $APP_NAME.app（会话骨架守护 v1.9，隐私版）"
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
 # v1.3 老版本走的是「登录项」，升级时顺手清掉
 osascript -e "tell application \"System Events\" to delete login item \"$APP_NAME\"" >/dev/null 2>&1
@@ -100,7 +104,7 @@ cat > "$APP/Contents/Info.plist" <<'PLISTEOF'
   <key>CFBundleIdentifier</key><string>local.dsh.mlight-bridge</string>
   <key>CFBundleExecutable</key><string>dsh-bridge</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.4</string>
+  <key>CFBundleShortVersionString</key><string>1.5</string>
   <key>LSBackgroundOnly</key><true/>
   <key>LSUIElement</key><true/>
 </dict>
@@ -111,7 +115,7 @@ cp "桥接守护/dsh-bridge" "$APP/Contents/MacOS/dsh-bridge"
 sed -i '' "s|__NODE_PATH__|$NODE_BIN|g" "$APP/Contents/MacOS/dsh-bridge"
 chmod +x "$APP/Contents/MacOS/dsh-bridge"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null || { err "Info.plist 生成失败"; exit 1; }
-ok "App 已生成（隐私版守护 v1.8，node 路径：$NODE_BIN）"
+ok "App 已生成（隐私版守护 v1.9，node 路径：${NODE_BIN}）"
 
 # ---------- 2. 安装 launchd 常驻代理 ----------
 say "第2步 安装 launchd 常驻代理 $LABEL"
@@ -158,11 +162,15 @@ with open(p, "wb") as f:
 print("    已写入:", env)
 PYEOF
 plutil -lint "$PLIST" >/dev/null || { err "plist 校验失败，中止"; exit 1; }
-ok "环境变量已写入（时间基准 $SINCE_MS）"
+ok "环境变量已写入（时间基准 ${SINCE_MS}）"
 
 # ---------- 4. 重启 MLight 服务（必须 bootout+bootstrap，kickstart 不重读配置！） ----------
 say "第4步 重启 MLight 服务加载新配置"
-mkdir -p "$HOME/.mlight-dsh-mirror" "$HOME/.mlight-claude-mirror"; printf '0 0\n' > "$HOME/.mlight-dsh-mirror/.claude-net-bytes"
+mkdir -p "$HOME/.mlight-dsh-mirror/_antigravity/live" "$HOME/.mlight-claude-mirror"
+rm -f "$HOME/.mlight-dsh-mirror/_antigravity/session.v1.jsonl" "$HOME/.mlight-dsh-mirror/_antigravity/.state.json" "$HOME/.mlight-dsh-mirror/_antigravity/.stamp"
+printf '0 0\n' > "$HOME/.mlight-dsh-mirror/.claude-net-bytes"
+[ -f "$HOME/.mlight-dsh-mirror/_antigravity/live/session.v1.jsonl" ] || printf '{"type":"session","version":4}\n' > "$HOME/.mlight-dsh-mirror/_antigravity/live/session.v1.jsonl"
+touch "$HOME/.mlight-dsh-mirror/_antigravity/live/session.v1.jsonl"
 launchctl bootout gui/$(id -u)/local.mlight.6807.autostart 2>/dev/null; sleep 4
 launchctl bootstrap gui/$(id -u) "$PLIST" 2>/dev/null || { sleep 4; launchctl bootstrap gui/$(id -u) "$PLIST"; }
 sleep 5
@@ -180,7 +188,7 @@ if [ -z "$MP" ]; then
   err "MLight 没有在 6807 端口起来。可打开 /Applications/6807AI状态灯MLight启动.app 看看报错，或重跑本安装器。"
   exit 1
 fi
-ok "MLight 运行中（PID $MP）"
+ok "MLight 运行中（PID ${MP}）"
 ENVOK=$(ps eww "$MP" | tr ' ' '\n' | grep -c "MLIGHT_DSH_SESSIONS" || true)
 [ "$ENVOK" -ge 1 ] && ok "环境变量已生效" || err "环境变量未生效！请手动执行：launchctl bootout gui/$(id -u)/local.mlight.6807.autostart && sleep 4 && launchctl bootstrap gui/$(id -u) $PLIST"
 

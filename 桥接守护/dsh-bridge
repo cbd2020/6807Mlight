@@ -1,18 +1,26 @@
 #!/bin/bash
-# 灯光桥接 · 会话骨架守护 v1.8（隐私版：DSH + Claude 双侧骨架）
+# 灯光桥接 · 会话骨架守护 v1.9（隐私版：DSH + Claude + Antigravity 三侧骨架）
+# v1.9：新增 Antigravity 侧监控（~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript.jsonl）
+#       → 内存解析后只向 ~/.mlight-dsh-mirror/_antigravity/live/session.v1.jsonl 追加无内容骨架事件
+#       （MLight 的 DeepSeekMonitor 要求两层子目录；支持多并发会话与新会话首回合即亮黄灯）。
 # v1.8：Claude 侧镜像改为 <项目>/<会话>/session.v1.jsonl —— MLight 的 ClaudeMonitor 只认
 #       session.v*.jsonl 文件名（v1.7 保留 <uuid>.jsonl 原名，灯从未检测到过 Claude 运行）。
-# 原则：原文件只读；解析全部在内存中完成；两个镜像目录里只写「无内容骨架事件」。
-#  - DSH：    ~/.dsh/sessions/**.jsonl.zstd   → ~/.mlight-dsh-mirror/**.jsonl（回合/提问标记）
-#  - Claude： ~/.claude/projects/**.jsonl     → ~/.mlight-claude-mirror/**/session.v1.jsonl（user/assistant标记，内容为"."）
+# 原则：原文件只读；解析全部在内存中完成；镜像目录里只写「无内容骨架事件」。
+#  - DSH：        ~/.dsh/sessions/**.jsonl.zstd                         → ~/.mlight-dsh-mirror/**.jsonl（回合/提问标记）
+#  - Claude：     ~/.claude/projects/**.jsonl                           → ~/.mlight-claude-mirror/**/session.v1.jsonl（user/assistant标记，内容为"."）
+#  - Antigravity：~/.gemini/antigravity*/brain/**/.system_generated/logs/transcript.jsonl
+#                                                                       → ~/.mlight-dsh-mirror/_antigravity/live/session.v1.jsonl（回合/提问标记）
 NODE=__NODE_PATH__
 SRC="$HOME/.dsh/sessions";      DST="$HOME/.mlight-dsh-mirror"
 CSRC="$HOME/.claude/projects";  CDST="$HOME/.mlight-claude-mirror"
+ADST="$DST/_antigravity/live";  AMIR="$ADST/session.v1.jsonl"; AST="$ADST/.stamp"; ASTATE="$ADST/.state.json"
 LOG="$HOME/Library/Logs/灯光桥接/mirror.log"
-mkdir -p "$(dirname "$LOG")" "$DST" "$CDST"
+mkdir -p "$(dirname "$LOG")" "$DST" "$CDST" "$ADST"
+[ -f "$AMIR" ] || printf '{"type":"session","version":4}\n' > "$AMIR"
 # 滑窗时间基准（防缝隙竞态，macOS 兼容）：每轮扫描前把时间戳文件盖到「本轮开始-1秒」，
-# 重复处理由 DSH 序号游标 / Claude 行数游标去重。初值回看1小时以补积压。
-LAST_D=$(date -v-3600S +%s); LAST_C=$(date -v-3600S +%s)
+# 重复处理由 DSH 序号游标 / Claude 行数游标 / Antigravity 行数游标去重。初值回看1小时以补积压。
+LAST_D=$(date -v-3600S +%s); LAST_C=$(date -v-3600S +%s); LAST_A=$(date -v-3600S +%s)
+TICK=0
 ST="$DST/.stamp"; CST="$CDST/.stamp"
 log(){ echo "$(date '+%m-%d %H:%M:%S') $*" >> "$LOG"; }
 [ -f "$LOG" ] && [ "$(stat -f%z "$LOG" 2>/dev/null || echo 0)" -gt 1048576 ] && : > "$LOG" && log "日志过大已清空"
@@ -61,6 +69,123 @@ if(out.length)fs.appendFileSync(dst,out.join("\n")+"\n");
 state[rel]=arr.length;fs.writeFileSync(stateFile,JSON.stringify(state));
 const st=fs.statSync(src);try{fs.utimesSync(dst,st.atime,st.mtime)}catch(e){}'
 
+# Antigravity 侧：明文按行增量解析 → 只向 _antigravity/session.v1.jsonl 输出无内容 turn/提问 骨架
+AJS='const fs=require("fs"),path=require("path"),os=require("os");
+const mir=process.argv[1],stateFile=process.argv[2],files=process.argv.slice(3);
+const now=Date.now();
+let state={nextSeq:1,nextTurn:1,convs:{}};
+try{const s=JSON.parse(fs.readFileSync(stateFile,"utf8"));if(s&&typeof s==="object")state=Object.assign(state,s);if(!state.convs)state.convs={}}catch(e){}
+if(!fs.existsSync(mir)){
+  fs.writeFileSync(mir,"{\"type\":\"session\",\"version\":4}\n");
+  state.nextSeq=1;state.nextTurn=1;
+  for(const k of Object.keys(state.convs)){state.convs[k].activeTurn=null;state.convs[k].pendingAsk=null;state.convs[k].pendingTools=0}
+}
+const out=[];
+const emit=o=>{out.push(JSON.stringify(Object.assign({seq:state.nextSeq++,time:now},o)))};
+const isAsk=tc=>Array.isArray(tc)&&tc.some(t=>t&&/ask.*question|askquestion/i.test(String(t.name||"")));
+const resolveAsk=rec=>{
+  if(!rec.pendingAsk)return;
+  emit({type:"tool/result",data:{turn:rec.activeTurn||0,message:{role:"tool",toolCallId:rec.pendingAsk,content:[{type:"text",text:"resolved"}],isError:false}}});
+  rec.pendingAsk=null;
+};
+const endTurn=rec=>{
+  resolveAsk(rec);
+  if(rec.activeTurn!==null&&rec.activeTurn!==undefined){
+    emit({type:"turn/end",data:{turn:rec.activeTurn}});
+    rec.activeTurn=null;
+  }
+  rec.pendingTools=0;
+};
+const startTurn=rec=>{
+  if(rec.activeTurn===null||rec.activeTurn===undefined){
+    const t=state.nextTurn++;
+    rec.activeTurn=t;
+    emit({type:"turn/start",data:{turn:t}});
+  }
+};
+const touched=new Set();
+for(const src of files){
+  let raw,st;try{raw=fs.readFileSync(src,"utf8");st=fs.statSync(src)}catch(e){continue}
+  const arr=raw.split("\n");if(arr.length&&arr[arr.length-1]==="")arr.pop();
+  const m=src.match(/\/(antigravity[^/]*)\/brain\/([^/]+)\/\.system_generated\/logs\/transcript\.jsonl$/);
+  if(!m)continue;
+  const key=m[1]+"/"+m[2];
+  touched.add(key);
+  let rec=state.convs[key];
+  if(!rec||arr.length<rec.processed){
+    if(rec&&rec.activeTurn!==null&&rec.activeTurn!==undefined)endTurn(rec);
+    const s={running:false,waitingAsk:false,pendingTools:0};
+    let okLen=arr.length;
+    for(let i=0;i<arr.length;i++){
+      if(!arr[i])continue;
+      let o;try{o=JSON.parse(arr[i])}catch(e){if(i===arr.length-1){okLen=i;break}continue}
+      if(o.type==="USER_INPUT"||o.type==="SYSTEM_MESSAGE"){s.running=true;s.waitingAsk=false;s.pendingTools=0}
+      else if(o.type==="PLANNER_RESPONSE"){
+        const tc=Array.isArray(o.tool_calls)?o.tool_calls:[];
+        if(tc.length){s.running=true;s.pendingTools=tc.length;s.waitingAsk=isAsk(tc)}
+        else{s.running=false;s.waitingAsk=false;s.pendingTools=0}
+      }else if(o.type==="GENERIC"){
+        if(s.pendingTools>0)s.pendingTools--;
+        if(s.pendingTools<=0)s.waitingAsk=false;
+      }else if(o.type==="ERROR_MESSAGE"||o.type==="USER_CANCELED"||o.status==="CANCELED"||o.status==="CANCELLED"){
+        s.running=false;s.waitingAsk=false;s.pendingTools=0;
+      }
+    }
+    rec={processed:okLen,activeTurn:null,pendingAsk:null,pendingTools:s.pendingTools,lastMtimeMs:st.mtimeMs};
+    if(s.running&&(now-st.mtimeMs<300000)){
+      startTurn(rec);
+      if(s.waitingAsk){
+        const cid="ag-q-"+state.nextSeq;
+        rec.pendingAsk=cid;
+        emit({type:"tool/call",data:{turn:rec.activeTurn,callId:cid,name:"ask_user_question"}});
+      }
+    }
+    state.convs[key]=rec;
+  }else{
+    rec.lastMtimeMs=st.mtimeMs;
+    for(let i=rec.processed;i<arr.length;i++){
+      if(!arr[i]){rec.processed=i+1;continue}
+      let o;try{o=JSON.parse(arr[i])}catch(e){if(i===arr.length-1)break;rec.processed=i+1;continue}
+      if(o.type==="USER_INPUT"||o.type==="SYSTEM_MESSAGE"){
+        resolveAsk(rec);startTurn(rec);rec.pendingTools=0;
+      }else if(o.type==="PLANNER_RESPONSE"){
+        const tc=Array.isArray(o.tool_calls)?o.tool_calls:[];
+        if(tc.length){
+          startTurn(rec);resolveAsk(rec);rec.pendingTools=tc.length;
+          if(isAsk(tc)){
+            const cid="ag-q-"+state.nextSeq;
+            rec.pendingAsk=cid;
+            emit({type:"tool/call",data:{turn:rec.activeTurn,callId:cid,name:"ask_user_question"}});
+          }
+        }else{endTurn(rec)}
+      }else if(o.type==="GENERIC"){
+        if(rec.pendingTools>0)rec.pendingTools--;
+        if(rec.pendingAsk&&rec.pendingTools<=0)resolveAsk(rec);
+      }else if(o.type==="ERROR_MESSAGE"||o.type==="USER_CANCELED"||o.status==="CANCELED"||o.status==="CANCELLED"){
+        endTurn(rec);
+      }
+      rec.processed=i+1;
+    }
+  }
+}
+for(const [k,rec] of Object.entries(state.convs)){
+  if(touched.has(k))continue;
+  if(rec.activeTurn!==null&&rec.activeTurn!==undefined){
+    const parts=k.split("/");
+    let mt=rec.lastMtimeMs||0,exists=true;
+    if(parts.length===2){
+      const p=path.join(os.homedir(),".gemini",parts[0],"brain",parts[1],".system_generated","logs","transcript.jsonl");
+      try{mt=fs.statSync(p).mtimeMs;rec.lastMtimeMs=mt}catch(e){exists=false}
+    }
+    const limit=rec.pendingAsk?1800000:600000;
+    if(!exists||(now-mt>limit))endTurn(rec);
+  }else if(now-(rec.lastMtimeMs||0)>14*86400*1000){
+    delete state.convs[k];
+  }
+}
+if(out.length)fs.appendFileSync(mir,out.join("\n")+"\n");
+fs.writeFileSync(stateFile,JSON.stringify(state));'
+
 while :; do
   if [ -d "$SRC" ]; then
     T0=$(date +%s)
@@ -89,5 +214,21 @@ while :; do
     find "$CDST" -name "session.v1.jsonl" -mtime +14 -delete 2>/dev/null
     find "$CDST" -mindepth 1 -type d -empty -delete 2>/dev/null
   fi
+  T2=$(date +%s)
+  touch -t "$(date -r $((LAST_A - 1)) +%Y%m%d%H%M.%S)" "$AST" 2>/dev/null
+  AFILES=()
+  for AG_DIR in "$HOME/.gemini/antigravity/brain" "$HOME/.gemini/antigravity-cli/brain" "$HOME/.gemini/antigravity-ide/brain"; do
+    [ -d "$AG_DIR" ] || continue
+    while IFS= read -r f; do
+      [ -n "$f" ] && AFILES+=("$f")
+    done < <(find "$AG_DIR" -maxdepth 4 -path "*/.system_generated/logs/transcript.jsonl" -newer "$AST" 2>/dev/null)
+  done
+  if [ "${#AFILES[@]}" -gt 0 ]; then
+    "$NODE" -e "$AJS" "$AMIR" "$ASTATE" "${AFILES[@]}" 2>>"$LOG" || log "Antigravity解析失败"
+  elif [ $((TICK % 15)) -eq 0 ] && [ -f "$ASTATE" ] && grep -q '"activeTurn":[0-9]' "$ASTATE" 2>/dev/null; then
+    "$NODE" -e "$AJS" "$AMIR" "$ASTATE" 2>>"$LOG" || log "Antigravity超时清理失败"
+  fi
+  LAST_A=$T2
+  TICK=$((TICK + 1))
   sleep 2
 done
