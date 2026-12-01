@@ -12,7 +12,7 @@
 | `灯光实验台.command` | 直接对灯发串口命令当场看效果（测试固件用） |
 | `原厂原始包/6807AI状态灯MLight-（macOS版）-1.2.1/` | **厂商原厂安装镜像**（dmg + 官方安装说明.txt），未做任何改动 |
 | `原厂原始包/6807AI状态MLight-（macOS版）-1.2.1.zip` | 厂商原厂分发包原件（与左侧文件夹内容逐字节一致，仅作存档备份） |
-| `桥接守护/dsh-bridge` | 会话骨架守护 v1.9 源码（安装器部署它，只替换 node 路径占位符） |
+| `桥接守护/dsh-bridge` | 会话骨架守护 v1.10 源码（安装器部署它，只替换 node 路径占位符） |
 | `桥接守护/local.mlight.dsh-bridge.plist` | launchd 常驻配置模板（KeepAlive，崩溃自动拉起） |
 | `固件源码/seven7.ino` | 状态灯七色固件源码（RP2040 Zero + 3×WS2812B） |
 | `固件源码/七色固件v1.uf2` | 编译好的固件（拖入刷写） |
@@ -121,6 +121,7 @@ DSH（~/.dsh/sessions）、Claude（~/.claude/projects）、Antigravity（~/.gem
 
 ## 版本历史
 
+- **v1.5.1（2026-12-01）**：守护升级 v1.10，完善 Claude Code 三处灯态边界：修复工具返回后长思考期（如 `--effort max`）误回绿灯；支持 `--dangerously-skip-permissions` 下 `AskUserQuestion` / `ExitPlanMode` 正常亮红灯；过滤 `/clear` 等本地斜杠命令与 `isMeta` 记录并增加 `turn_duration` / `Esc` 中断兜底防止卡黄灯。
 - **v1.5（2026-11-30）**：守护升级 v1.9，新增 **Antigravity（2.0 / CLI / IDE）** 实时骨架监控（复用 `~/.mlight-dsh-mirror/_antigravity/live/session.v1.jsonl` 两层目录通道，支持多并发、`ask_question` 红灯与新会话首回合即亮黄灯）；修复 macOS 27 Bash 3.2 下 `安装.command`/`自检.command` 的 `$VAR）` 未加花括号报错及 `自检.command` 第 82 行 Python 括号语法错误。
 - **v1.4.1（2026-11-23）**：收编厂商原厂原始包（dmg + 官方安装说明 + zip 原件）；安装器没检测到 MLight 时自动挂载原厂镜像弹官方安装器，装完自动继续；MLight 缺开机配置时自动启动一次补生成。
 - **v1.4（2026-11-23）**：安装器改用 launchd 代理常驻（替代登录项）；守护源码独立到 `桥接守护/`；收录七色固件源码。

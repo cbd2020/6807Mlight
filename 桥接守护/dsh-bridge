@@ -1,5 +1,9 @@
 #!/bin/bash
-# 灯光桥接 · 会话骨架守护 v1.9（隐私版：DSH + Claude + Antigravity 三侧骨架）
+# 灯光桥接 · 会话骨架守护 v1.10（隐私版：DSH + Claude + Antigravity 三侧骨架）
+# v1.10：修复 Claude Code 三处状态灯边界问题：
+#       1) 工具返回（tool_result）后长思考期补续跑骨架，防止原厂 MLight 误切绿灯；
+#       2) --dangerously-skip-permissions 下调用 AskUserQuestion / ExitPlanMode 时临时切 default 触发红灯；
+#       3) 过滤 isMeta 与 /clear 等本地斜杠命令，增加 turn_duration 与 Esc 中断兜底防止卡黄灯。
 # v1.9：新增 Antigravity 侧监控（~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript.jsonl）
 #       → 内存解析后只向 ~/.mlight-dsh-mirror/_antigravity/live/session.v1.jsonl 追加无内容骨架事件
 #       （MLight 的 DeepSeekMonitor 要求两层子目录；支持多并发会话与新会话首回合即亮黄灯）。
@@ -49,24 +53,76 @@ if(out.length)fs.appendFileSync(dstPath,out.map(o=>JSON.stringify(o)).join("\n")
 const st=fs.statSync(srcPath);try{fs.utimesSync(dstPath,st.atime,st.mtime)}catch(e){}'
 
 # Claude 侧：明文按行增量解析 → 只输出 user/assistant 骨架（内容全部替换为 "."）
+# 兼容原厂 MLight 两个已知缺陷：
+#   1) MLight 在收到 user tool_result 清空 pendingToolUses 后会误把 running 置为 false，导致工具返回后的
+#      长思考期误亮绿灯 → 全部待处理 tool_use 返回且非用户中断时，补一条无内容 user 续跑骨架保持黄灯。
+#   2) MLight 不识别工具名，在 --dangerously-skip-permissions（bypassPermissions）下调用 AskUserQuestion
+#      / ExitPlanMode 时不会亮红灯 → 检测到交互提问工具时临时写入 permission-mode:default 触发红灯，
+#      收到对应 tool_result 或 end_turn 后恢复原 permissionMode。
 CJS='const fs=require("fs");const src=process.argv[1],dst=process.argv[2],stateFile=process.argv[3],rel=process.argv[4];
 const arr=fs.readFileSync(src,"utf8").split("\n");if(arr.length&&arr[arr.length-1]==="")arr.pop();
 let state={};try{state=JSON.parse(fs.readFileSync(stateFile,"utf8"))}catch(e){}
-let processed=Math.max(0,state[rel]|0);
-if(arr.length<processed){processed=0;try{fs.writeFileSync(dst,"")}catch(e){}}
+const ent=state[rel];
+let processed=Math.max(0,(typeof ent==="number"?ent:(ent&&ent.n))|0);
+const pending=new Set(Array.isArray(ent&&ent.p)?ent.p:[]);
+const askSet=new Set(Array.isArray(ent&&ent.a)?ent.a:[]);
+let pm=(ent&&typeof ent.pm==="string")?ent.pm:"";
+const isAskTool=n=>/ask.*question|askquestion|exitplanmode|request_user_input/i.test(String(n||""));
+if(arr.length<processed){processed=0;pending.clear();askSet.clear();pm="";try{fs.writeFileSync(dst,"")}catch(e){}}
 const out=[];
-for(let i=processed;i<arr.length;i++){let o;try{o=JSON.parse(arr[i])}catch(e){continue}
-if(o.type==="user"){let c=o.message&&o.message.content;let mc=".";
+let nextIdx=arr.length;
+for(let i=processed;i<arr.length;i++){let o;try{o=JSON.parse(arr[i])}catch(e){if(i===arr.length-1){nextIdx=i;break}continue}
+const opm=o.permissionMode||o["permission-mode"];
+if(typeof opm==="string"&&opm)pm=opm;
+if(o.type==="permission-mode"){
+  if(askSet.size===0&&pm)out.push(JSON.stringify({type:"permission-mode",permissionMode:pm}));
+}else if(o.type==="system"&&o.subtype==="turn_duration"){
+  pending.clear();askSet.clear();
+  out.push(JSON.stringify({type:"assistant",timestamp:o.timestamp,message:{role:"assistant",content:[{type:"text",text:"."}],stop_reason:"end_turn",stop_sequence:null}}));
+}else if(o.type==="user"){
+if(o.isMeta)continue;
+let c=o.message&&o.message.content;let mc=".";
+const hasToolRes=Array.isArray(c)&&c.some(b=>b&&b.type==="tool_result");
+if(!hasToolRes){
+  const rawTxt=typeof c==="string"?c:(Array.isArray(c)?c.map(b=>b&&b.type==="text"?String(b.text||""):"").join(""):"");
+  if(/^\s*<(local-command-caveat|command-name|command-message|command-args|local-command-stdout|local-command-stderr)\b/.test(rawTxt))continue;
+  if(/\[Request interrupted by user/i.test(rawTxt)){
+    pending.clear();askSet.clear();
+    out.push(JSON.stringify({type:"assistant",timestamp:o.timestamp,message:{role:"assistant",content:[{type:"text",text:"."}],stop_reason:"end_turn",stop_sequence:null}}));
+    continue;
+  }
+}
 if(Array.isArray(c))mc=c.map(b=>b&&b.type==="tool_result"?{type:"tool_result",tool_use_id:b.tool_use_id}:{type:"text",text:"."});
-out.push(JSON.stringify({type:"user",timestamp:o.timestamp,permissionMode:o.permissionMode||o["permission-mode"],message:{role:"user",content:mc}}))}
+if(hasToolRes){
+  const hadAsk=askSet.size>0;
+  for(const b of c)if(b&&b.type==="tool_result"&&b.tool_use_id){pending.delete(b.tool_use_id);askSet.delete(b.tool_use_id)}
+  if(hadAsk&&askSet.size===0&&pm)out.push(JSON.stringify({type:"permission-mode",permissionMode:pm}));
+  const u={type:"user",timestamp:o.timestamp,message:{role:"user",content:mc}};
+  if(askSet.size===0&&pm)u.permissionMode=pm;
+  out.push(JSON.stringify(u));
+  const aborted=c.some(b=>b&&b.type==="tool_result"&&b.is_error&&/interrupted by user|rejected/i.test(String(b.content||"")));
+  if(pending.size===0&&!aborted){
+    const cont={type:"user",timestamp:o.timestamp,message:{role:"user",content:"."}};
+    if(pm)cont.permissionMode=pm;
+    out.push(JSON.stringify(cont));
+  }
+}else{pending.clear();askSet.clear();
+  const u={type:"user",timestamp:o.timestamp,message:{role:"user",content:mc}};
+  if(pm)u.permissionMode=pm;
+  out.push(JSON.stringify(u));
+}}
 else if(o.type==="assistant"){const m=o.message||{};let c=m.content;let mc=[{type:"text",text:"."}];
-if(Array.isArray(c))mc=c.map(b=>b&&b.type==="tool_use"?{type:"tool_use",id:b.id}:{type:"text",text:"."});
+let enteredAsk=false;
+if(Array.isArray(c)){mc=c.map(b=>b&&b.type==="tool_use"?{type:"tool_use",id:b.id}:{type:"text",text:"."});
+for(const b of c)if(b&&b.type==="tool_use"&&b.id){pending.add(b.id);if(isAskTool(b.name)){askSet.add(b.id);enteredAsk=true}}}
+if(enteredAsk)out.push(JSON.stringify({type:"permission-mode",permissionMode:"default"}));
+if(m.stop_reason==="end_turn"){const hadAsk=askSet.size>0;pending.clear();askSet.clear();if(hadAsk&&pm)out.push(JSON.stringify({type:"permission-mode",permissionMode:pm}))}
 const line={type:"assistant",timestamp:o.timestamp,message:{role:"assistant",content:mc}};
 if("stop_reason" in m)line.message.stop_reason=m.stop_reason;
 if("stop_sequence" in m)line.message.stop_sequence=m.stop_sequence;
 out.push(JSON.stringify(line))}}
 if(out.length)fs.appendFileSync(dst,out.join("\n")+"\n");
-state[rel]=arr.length;fs.writeFileSync(stateFile,JSON.stringify(state));
+state[rel]={n:nextIdx,p:Array.from(pending),a:Array.from(askSet),pm:pm};fs.writeFileSync(stateFile,JSON.stringify(state));
 const st=fs.statSync(src);try{fs.utimesSync(dst,st.atime,st.mtime)}catch(e){}'
 
 # Antigravity 侧：明文按行增量解析 → 只向 _antigravity/session.v1.jsonl 输出无内容 turn/提问 骨架
