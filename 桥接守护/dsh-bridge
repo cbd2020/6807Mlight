@@ -1,5 +1,7 @@
 #!/bin/bash
-# 灯光桥接 · 会话骨架守护 v1.10（隐私版：DSH + Claude + Antigravity 三侧骨架）
+# 灯光桥接 · 会话骨架守护 v1.11（隐私版：DSH + Claude + Antigravity 三侧骨架）
+# v1.11：Antigravity 多会话/子会话改为聚合虚拟状态机再写入单一 session.v1.jsonl，
+#        解决原厂 MLight 单文件只追踪一个 activeTurn、子会话/并发会话结束时把仍在运行的主会话误切绿灯的问题。
 # v1.10：修复 Claude Code 三处状态灯边界问题：
 #       1) 工具返回（tool_result）后长思考期补续跑骨架，防止原厂 MLight 误切绿灯；
 #       2) --dangerously-skip-permissions 下调用 AskUserQuestion / ExitPlanMode 时临时切 default 触发红灯；
@@ -125,38 +127,50 @@ if(out.length)fs.appendFileSync(dst,out.join("\n")+"\n");
 state[rel]={n:nextIdx,p:Array.from(pending),a:Array.from(askSet),pm:pm};fs.writeFileSync(stateFile,JSON.stringify(state));
 const st=fs.statSync(src);try{fs.utimesSync(dst,st.atime,st.mtime)}catch(e){}'
 
-# Antigravity 侧：明文按行增量解析 → 只向 _antigravity/session.v1.jsonl 输出无内容 turn/提问 骨架
+# Antigravity 侧：明文按行增量解析 → 聚合全部并发会话/子会话为单一虚拟回合后，
+# 仅向 _antigravity/live/session.v1.jsonl 输出无内容 turn/提问 骨架（避免 MLight 单文件嵌套回合覆盖）
 AJS='const fs=require("fs"),path=require("path"),os=require("os");
 const mir=process.argv[1],stateFile=process.argv[2],files=process.argv.slice(3);
 const now=Date.now();
-let state={nextSeq:1,nextTurn:1,convs:{}};
-try{const s=JSON.parse(fs.readFileSync(stateFile,"utf8"));if(s&&typeof s==="object")state=Object.assign(state,s);if(!state.convs)state.convs={}}catch(e){}
+let state={nextSeq:1,nextTurn:1,virtualTurn:null,virtualAsk:null,convs:{}};
+try{
+  const s=JSON.parse(fs.readFileSync(stateFile,"utf8"));
+  if(s&&typeof s==="object"){
+    state=Object.assign(state,s);
+    if(!state.convs)state.convs={};
+    // 兼容从 v1.10（无 virtualTurn，各会话存 activeTurn/pendingAsk）平滑迁移
+    if(!("virtualTurn" in s)){
+      let maxT=null,askId=null;
+      for(const c of Object.values(state.convs)){
+        if(c.activeTurn!==null&&c.activeTurn!==undefined){
+          c.running=true;
+          if(maxT===null||c.activeTurn>maxT)maxT=c.activeTurn;
+          delete c.activeTurn;
+        }
+        if(c.pendingAsk){c.waitingAsk=true;askId=c.pendingAsk;delete c.pendingAsk}
+      }
+      state.virtualTurn=maxT;state.virtualAsk=askId;
+    }
+  }
+}catch(e){}
 if(!fs.existsSync(mir)){
   fs.writeFileSync(mir,"{\"type\":\"session\",\"version\":4}\n");
-  state.nextSeq=1;state.nextTurn=1;
-  for(const k of Object.keys(state.convs)){state.convs[k].activeTurn=null;state.convs[k].pendingAsk=null;state.convs[k].pendingTools=0}
+  state.nextSeq=1;state.nextTurn=1;state.virtualTurn=null;state.virtualAsk=null;
 }
 const out=[];
 const emit=o=>{out.push(JSON.stringify(Object.assign({seq:state.nextSeq++,time:now},o)))};
 const isAsk=tc=>Array.isArray(tc)&&tc.some(t=>t&&/ask.*question|askquestion/i.test(String(t.name||"")));
-const resolveAsk=rec=>{
-  if(!rec.pendingAsk)return;
-  emit({type:"tool/result",data:{turn:rec.activeTurn||0,message:{role:"tool",toolCallId:rec.pendingAsk,content:[{type:"text",text:"resolved"}],isError:false}}});
-  rec.pendingAsk=null;
-};
-const endTurn=rec=>{
-  resolveAsk(rec);
-  if(rec.activeTurn!==null&&rec.activeTurn!==undefined){
-    emit({type:"turn/end",data:{turn:rec.activeTurn}});
-    rec.activeTurn=null;
-  }
-  rec.pendingTools=0;
-};
-const startTurn=rec=>{
-  if(rec.activeTurn===null||rec.activeTurn===undefined){
-    const t=state.nextTurn++;
-    rec.activeTurn=t;
-    emit({type:"turn/start",data:{turn:t}});
+const applyLine=(s,o)=>{
+  if(o.type==="USER_INPUT"||o.type==="SYSTEM_MESSAGE"){s.running=true;s.waitingAsk=false;s.pendingTools=0}
+  else if(o.type==="PLANNER_RESPONSE"){
+    const tc=Array.isArray(o.tool_calls)?o.tool_calls:[];
+    if(tc.length){s.running=true;s.pendingTools=tc.length;s.waitingAsk=isAsk(tc)}
+    else{s.running=false;s.waitingAsk=false;s.pendingTools=0}
+  }else if(o.type==="GENERIC"){
+    if(s.pendingTools>0)s.pendingTools--;
+    if(s.pendingTools<=0)s.waitingAsk=false;
+  }else if(o.type==="ERROR_MESSAGE"||o.type==="USER_CANCELED"||o.status==="CANCELED"||o.status==="CANCELLED"){
+    s.running=false;s.waitingAsk=false;s.pendingTools=0;
   }
 };
 const touched=new Set();
@@ -169,74 +183,64 @@ for(const src of files){
   touched.add(key);
   let rec=state.convs[key];
   if(!rec||arr.length<rec.processed){
-    if(rec&&rec.activeTurn!==null&&rec.activeTurn!==undefined)endTurn(rec);
     const s={running:false,waitingAsk:false,pendingTools:0};
     let okLen=arr.length;
     for(let i=0;i<arr.length;i++){
       if(!arr[i])continue;
       let o;try{o=JSON.parse(arr[i])}catch(e){if(i===arr.length-1){okLen=i;break}continue}
-      if(o.type==="USER_INPUT"||o.type==="SYSTEM_MESSAGE"){s.running=true;s.waitingAsk=false;s.pendingTools=0}
-      else if(o.type==="PLANNER_RESPONSE"){
-        const tc=Array.isArray(o.tool_calls)?o.tool_calls:[];
-        if(tc.length){s.running=true;s.pendingTools=tc.length;s.waitingAsk=isAsk(tc)}
-        else{s.running=false;s.waitingAsk=false;s.pendingTools=0}
-      }else if(o.type==="GENERIC"){
-        if(s.pendingTools>0)s.pendingTools--;
-        if(s.pendingTools<=0)s.waitingAsk=false;
-      }else if(o.type==="ERROR_MESSAGE"||o.type==="USER_CANCELED"||o.status==="CANCELED"||o.status==="CANCELLED"){
-        s.running=false;s.waitingAsk=false;s.pendingTools=0;
-      }
+      applyLine(s,o);
     }
-    rec={processed:okLen,activeTurn:null,pendingAsk:null,pendingTools:s.pendingTools,lastMtimeMs:st.mtimeMs};
-    if(s.running&&(now-st.mtimeMs<300000)){
-      startTurn(rec);
-      if(s.waitingAsk){
-        const cid="ag-q-"+state.nextSeq;
-        rec.pendingAsk=cid;
-        emit({type:"tool/call",data:{turn:rec.activeTurn,callId:cid,name:"ask_user_question"}});
-      }
-    }
+    const fresh=(now-st.mtimeMs<300000);
+    rec={processed:okLen,running:Boolean(s.running&&fresh),waitingAsk:Boolean(s.running&&s.waitingAsk&&fresh),pendingTools:s.pendingTools,lastMtimeMs:st.mtimeMs};
     state.convs[key]=rec;
   }else{
     rec.lastMtimeMs=st.mtimeMs;
     for(let i=rec.processed;i<arr.length;i++){
       if(!arr[i]){rec.processed=i+1;continue}
       let o;try{o=JSON.parse(arr[i])}catch(e){if(i===arr.length-1)break;rec.processed=i+1;continue}
-      if(o.type==="USER_INPUT"||o.type==="SYSTEM_MESSAGE"){
-        resolveAsk(rec);startTurn(rec);rec.pendingTools=0;
-      }else if(o.type==="PLANNER_RESPONSE"){
-        const tc=Array.isArray(o.tool_calls)?o.tool_calls:[];
-        if(tc.length){
-          startTurn(rec);resolveAsk(rec);rec.pendingTools=tc.length;
-          if(isAsk(tc)){
-            const cid="ag-q-"+state.nextSeq;
-            rec.pendingAsk=cid;
-            emit({type:"tool/call",data:{turn:rec.activeTurn,callId:cid,name:"ask_user_question"}});
-          }
-        }else{endTurn(rec)}
-      }else if(o.type==="GENERIC"){
-        if(rec.pendingTools>0)rec.pendingTools--;
-        if(rec.pendingAsk&&rec.pendingTools<=0)resolveAsk(rec);
-      }else if(o.type==="ERROR_MESSAGE"||o.type==="USER_CANCELED"||o.status==="CANCELED"||o.status==="CANCELLED"){
-        endTurn(rec);
-      }
+      applyLine(rec,o);
       rec.processed=i+1;
     }
   }
 }
 for(const [k,rec] of Object.entries(state.convs)){
   if(touched.has(k))continue;
-  if(rec.activeTurn!==null&&rec.activeTurn!==undefined){
+  if(rec.running){
     const parts=k.split("/");
     let mt=rec.lastMtimeMs||0,exists=true;
     if(parts.length===2){
       const p=path.join(os.homedir(),".gemini",parts[0],"brain",parts[1],".system_generated","logs","transcript.jsonl");
       try{mt=fs.statSync(p).mtimeMs;rec.lastMtimeMs=mt}catch(e){exists=false}
     }
-    const limit=rec.pendingAsk?1800000:600000;
-    if(!exists||(now-mt>limit))endTurn(rec);
+    const limit=rec.waitingAsk?1800000:600000;
+    if(!exists||(now-mt>limit)){rec.running=false;rec.waitingAsk=false;rec.pendingTools=0}
   }else if(now-(rec.lastMtimeMs||0)>14*86400*1000){
     delete state.convs[k];
+  }
+}
+const anyRunning=Object.values(state.convs).some(c=>c&&c.running);
+const anyAsk=Object.values(state.convs).some(c=>c&&c.running&&c.waitingAsk);
+if(anyRunning){
+  if(state.virtualTurn===null||state.virtualTurn===undefined){
+    state.virtualTurn=state.nextTurn++;
+    emit({type:"turn/start",data:{turn:state.virtualTurn}});
+  }
+  if(anyAsk&&!state.virtualAsk){
+    const cid="ag-q-"+state.nextSeq;
+    state.virtualAsk=cid;
+    emit({type:"tool/call",data:{turn:state.virtualTurn,callId:cid,name:"ask_user_question"}});
+  }else if(!anyAsk&&state.virtualAsk){
+    emit({type:"tool/result",data:{turn:state.virtualTurn,message:{role:"tool",toolCallId:state.virtualAsk,content:[{type:"text",text:"resolved"}],isError:false}}});
+    state.virtualAsk=null;
+  }
+}else{
+  if(state.virtualAsk){
+    emit({type:"tool/result",data:{turn:state.virtualTurn||0,message:{role:"tool",toolCallId:state.virtualAsk,content:[{type:"text",text:"resolved"}],isError:false}}});
+    state.virtualAsk=null;
+  }
+  if(state.virtualTurn!==null&&state.virtualTurn!==undefined){
+    emit({type:"turn/end",data:{turn:state.virtualTurn}});
+    state.virtualTurn=null;
   }
 }
 if(out.length)fs.appendFileSync(mir,out.join("\n")+"\n");
@@ -281,7 +285,7 @@ while :; do
   done
   if [ "${#AFILES[@]}" -gt 0 ]; then
     "$NODE" -e "$AJS" "$AMIR" "$ASTATE" "${AFILES[@]}" 2>>"$LOG" || log "Antigravity解析失败"
-  elif [ $((TICK % 15)) -eq 0 ] && [ -f "$ASTATE" ] && grep -q '"activeTurn":[0-9]' "$ASTATE" 2>/dev/null; then
+  elif [ $((TICK % 15)) -eq 0 ] && [ -f "$ASTATE" ] && grep -q '"running":true' "$ASTATE" 2>/dev/null; then
     "$NODE" -e "$AJS" "$AMIR" "$ASTATE" 2>>"$LOG" || log "Antigravity超时清理失败"
   fi
   LAST_A=$T2

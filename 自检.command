@@ -72,7 +72,7 @@ import json,sys
 try:
     s=json.load(open(sys.argv[1]))
     convs=s.get("convs",{})
-    active=sum(1 for c in convs.values() if c.get("activeTurn") is not None)
+    active=sum(1 for c in convs.values() if c.get("running") or c.get("activeTurn") is not None)
     seq=s.get("nextSeq",1)-1
     print(f"已追踪 {len(convs)} 个会话，当前活跃 {active} 个，seq={seq}")
 except Exception:
