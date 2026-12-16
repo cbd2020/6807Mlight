@@ -1,18 +1,18 @@
 # 6807Mlight · 状态灯桥接与七色固件
 
-> 一句话：让 6807AI状态灯MLight（那个 USB 状态灯）识别 **DeepSeek Harness（DSH，命令行/Web 版）**、**Claude Code 终端版** 和 **Antigravity（2.0 / CLI / IDE）** 的运行状态——正在干活亮黄灯（呼吸），等你确认闪红灯，空闲绿灯。仓库里还带了这盏灯自己的 **七色固件** 源码。
+> 一句话：让 6807AI状态灯MLight（那个 USB 状态灯）识别 **DeepSeek Harness（DSH，命令行/Web 版）**、**Claude Code 终端版**、**Antigravity（2.0 / CLI / IDE）** 以及 **Codex 云端任务（`hostId=durable`）** 的运行状态——正在干活亮黄灯（呼吸），等你确认闪红灯，空闲绿灯。仓库里还带了这盏灯自己的 **七色固件** 源码。
 
 ## 仓库里有什么
 
 | 文件/目录 | 作用 |
 |---|---|
-| `安装.command` | 双击安装（唯一需要做的事），v1.5 |
-| `自检.command` | 双击体检，哪环坏了告诉你怎么修，v1.5 |
+| `安装.command` | 双击安装（唯一需要做的事），v1.6 |
+| `自检.command` | 双击体检，哪环坏了告诉你怎么修，v1.6 |
 | `卸载.command` | 双击卸载，只删本包装的东西，不动状态灯本体 |
 | `灯光实验台.command` | 直接对灯发串口命令当场看效果（测试固件用） |
 | `原厂原始包/6807AI状态灯MLight-（macOS版）-1.2.1/` | **厂商原厂安装镜像**（dmg + 官方安装说明.txt），未做任何改动 |
 | `原厂原始包/6807AI状态MLight-（macOS版）-1.2.1.zip` | 厂商原厂分发包原件（与左侧文件夹内容逐字节一致，仅作存档备份） |
-| `桥接守护/dsh-bridge` | 会话骨架守护 v1.11 源码（安装器部署它，只替换 node 路径占位符） |
+| `桥接守护/dsh-bridge` | 会话骨架守护 v1.12 源码（安装器部署它，只替换 node 路径占位符） |
 | `桥接守护/local.mlight.dsh-bridge.plist` | launchd 常驻配置模板（KeepAlive，崩溃自动拉起） |
 | `固件源码/seven7.ino` | 状态灯七色固件源码（RP2040 Zero + 3×WS2812B） |
 | `固件源码/七色固件v1.uf2` | 编译好的固件（拖入刷写） |
@@ -78,7 +78,8 @@ DSH（~/.dsh/sessions）、Claude（~/.claude/projects）、Antigravity（~/.gem
 1. `/Applications/灯光桥接.app`：一个不占资源的小守护程序（隐私版）。由 **launchd 代理 `local.mlight.dsh-bridge` 常驻**（崩溃/退出自动拉起，登录自启，日志在 `~/Library/Logs/灯光桥接/launchd.log`）。每 2 秒看一眼 `~/.dsh/sessions` 里有没有会话文件变动；有就在**内存里**解压解析，只把「无内容骨架事件」（回合开始/结束、提问/应答的标记）写进 `~/.mlight-dsh-mirror`。状态灯只读这些标记——**你的对话内容、文件路径、命令输出一个字都不会给它**；对 DSH 原文件永远只读。
 2. Claude 同理：监看 `~/.claude/projects`（明文会话），在内存里解析后只把 user/assistant 的骨架标记（时间戳、权限模式、结束原因，内容全部是「.」）写进 `~/.mlight-claude-mirror/<项目>/<会话>/session.v1.jsonl`（v1.8 起改用这个命名，MLight 只认 `session.v*.jsonl`；14 天以上的过期骨架和空目录自动清理）。MLight 被环境变量指向该镜像，**再也不接触你的真实 Claude 会话**。实测：真实文件 99712 字节 → 骨架约 471 字节，内容指纹零泄漏。
 3. Antigravity 同理（v1.5 / 守护 v1.9 新增）：监看 `~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript.jsonl`（兼容 Antigravity 2.0 / CLI / IDE），在内存中按行增量解析回合与 `ask_question` 状态，仅向 `~/.mlight-dsh-mirror/_antigravity/live/session.v1.jsonl`（复用 MLight 的 `DeepSeekMonitor` 通道，需两层子目录）追加无内容骨架事件（`turn/start`、`turn/end`、`ask_user_question` 的 `tool/call` 与 `tool/result`）。支持多会话并发、全新会话首回合即亮黄灯、异常中断 10 分钟自动超时复位，且**不改动 Antigravity 本体与配置，零用户内容落盘**。
-4. launchd 代理配置：`~/Library/LaunchAgents/local.mlight.dsh-bridge.plist`。
+4. Codex 云端任务（v1.6 / 守护 v1.12 新增）：原厂 `ChatGPTMonitor` 只读本地 `~/.codex/sessions/rollout-*.jsonl`，不识别 `ChatGPT.app` 的云端容器任务（`hostId=durable`）。守护会按字节增量读取 `~/Library/Logs/com.openai.codex/**/codex-desktop-*.log`，自动过滤掉本地会话，只追踪云端会话的启动（`turn/addUserMessage`/`turn-start`）、中断（`turn/interrupt`）和桌面通知（`turn-complete`/权限提问），通过 MLight 官方 `POST /api/agent/state` 直接上报到页面已有的 **ChatGPT（`codex`）** 槽位（显示「Codex 云端任务正在运行/等待确认」，与 DeepSeek Harness 区分），结束后 1 秒自动无痕回退原厂本地 Codex 监控。建议在 Codex 设置中将 **Notifications → Turn completion** 设为 **Always**，确保窗口聚焦时也能即时回绿。
+5. launchd 代理配置：`~/Library/LaunchAgents/local.mlight.dsh-bridge.plist`。
 5. 状态灯的开机启动配置（`~/Library/LaunchAgents/local.mlight.6807.autostart.plist`）里写入 5 个环境变量，告诉它：DSH 和 Claude 算已连接、DSH 的会话去镜像目录读、Claude 也读镜像、网络采样读假数据、只关心安装时刻之后的会话。
 6. 日志在 `~/Library/Logs/灯光桥接/`（`mirror.log` 出错才写，超过 1MB 自动清空；`launchd.log` 是 launchd 的输出）。
 
@@ -121,6 +122,7 @@ DSH（~/.dsh/sessions）、Claude（~/.claude/projects）、Antigravity（~/.gem
 
 ## 版本历史
 
+- **v1.6（2026-12-16）**：守护升级 v1.12，新增 **Codex 云端任务（`hostId=durable`）** 监控：按字节增量解析 `~/Library/Logs/com.openai.codex/**/codex-desktop-*.log`，跨文件按时间排序后通过 MLight 官方 `POST /api/agent/state` 上报至页面已有的 **ChatGPT（`codex`）** 槽位（与 DeepSeek Harness 区分，空闲时 1 秒自动回退本地 Codex 监控）；同步更新 `安装.command` 与 `自检.command`。
 - **v1.5.2（2026-12-03）**：守护升级 v1.11，Antigravity 多会话与子代理改为聚合单一虚拟状态机（`virtualTurn`），修复子会话/并发会话结束时原厂 MLight 单文件 `activeTurn` 被清空导致仍在运行的主会话误变绿灯的问题；同步更新 `自检.command` 活跃会话统计。
 - **v1.5.1（2026-12-01）**：守护升级 v1.10，完善 Claude Code 三处灯态边界：修复工具返回后长思考期（如 `--effort max`）误回绿灯；支持 `--dangerously-skip-permissions` 下 `AskUserQuestion` / `ExitPlanMode` 正常亮红灯；过滤 `/clear` 等本地斜杠命令与 `isMeta` 记录并增加 `turn_duration` / `Esc` 中断兜底防止卡黄灯。
 - **v1.5（2026-11-30）**：守护升级 v1.9，新增 **Antigravity（2.0 / CLI / IDE）** 实时骨架监控（复用 `~/.mlight-dsh-mirror/_antigravity/live/session.v1.jsonl` 两层目录通道，支持多并发、`ask_question` 红灯与新会话首回合即亮黄灯）；修复 macOS 27 Bash 3.2 下 `安装.command`/`自检.command` 的 `$VAR）` 未加花括号报错及 `自检.command` 第 82 行 Python 括号语法错误。

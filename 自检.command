@@ -1,5 +1,5 @@
 #!/bin/bash
-# 灯光桥接 · 自检 v1.5：逐项检查链路（DSH + Claude + Antigravity），哪项 ✗ 就按提示处理
+# 灯光桥接 · 自检 v1.6：逐项检查链路（DSH + Claude + Antigravity + Codex 云端），哪项 ✗ 就按提示处理
 set -u
 APP_NAME="灯光桥接"
 LABEL="local.mlight.dsh-bridge"
@@ -86,6 +86,29 @@ else
   bad "缺 $AM → 重跑 安装.command"
 fi
 
+say "== 2.8 Codex 云端任务桥接（上报至 ChatGPT 槽位）=="
+XS="$HOME/.mlight-dsh-mirror/_codex_cloud/.state.json"
+if [ -d "$HOME/Library/Logs/com.openai.codex" ]; then
+  if [ -f "$XS" ]; then
+    CX_INFO=$(python3 -c '
+import json,sys
+try:
+    s=json.load(open(sys.argv[1]))
+    convs=s.get("convs",{})
+    active=sum(1 for c in convs.values() if c.get("running"))
+    rep=s.get("reportedState","idle")
+    print(f"已追踪 {len(convs)} 个云端会话，当前活跃 {active} 个，上报状态={rep}")
+except Exception:
+    print("状态文件可读")
+' "$XS" 2>/dev/null)
+    ok "Codex 云端监控正常（${CX_INFO}）"
+  else
+    ok "Codex 日志目录存在（等待云端会话活动后生成状态）"
+  fi
+else
+  ok "（本机未检测到 com.openai.codex 日志目录，跳过）"
+fi
+
 say "== 3. MLight 服务与环境变量 =="
 MP=$(lsof -ti :6807 -sTCP:LISTEN 2>/dev/null | head -1)
 if [ -n "$MP" ]; then ok "MLight 运行中（PID ${MP}）"; else bad "6807 端口无服务 → 打开 6807AI状态灯MLight启动.app"; fi
@@ -101,7 +124,7 @@ curl -s -m 4 http://127.0.0.1:6807/api/status 2>/dev/null | python3 -c "
 import json,sys
 try: d=json.load(sys.stdin)
 except Exception: print('  ❌ /api/status 读不到'); sys.exit()
-for key,name in [('codex','ChatGPT'),('claude','Claude'),('deepseek','DeepSeek Harness（含 Antigravity 桥接）')]:
+for key,name in [('codex','ChatGPT（含本地与 Codex 云端）'),('claude','Claude'),('deepseek','DeepSeek Harness（含 Antigravity 桥接）')]:
     e=[x for x in d['evidence'] if x['key']=='agent.%s.connected'%key]
     print(('  ✅ ' if e and e[0]['state']=='yes' else '  ❌ ')+name+('：'+e[0].get('detail','') if e else '：无数据'))
 print('  当前灯光指令:', d['decision']['logicalCommand'])

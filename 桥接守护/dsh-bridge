@@ -1,5 +1,9 @@
 #!/bin/bash
-# 灯光桥接 · 会话骨架守护 v1.11（隐私版：DSH + Claude + Antigravity 三侧骨架）
+# 灯光桥接 · 会话骨架守护 v1.12（隐私版：DSH + Claude + Antigravity + Codex 云端四侧监控）
+# v1.12：新增 Codex 云端/远端容器任务（hostId=durable）监控：监听 ~/Library/Logs/com.openai.codex/**/codex-desktop-*.log
+#        的回合启动（turn/addUserMessage / turn-start）、中断（turn/interrupt）与桌面通知（turn-complete / 权限提问），
+#        通过 MLight 官方 POST /api/agent/state 上报到页面已有的 ChatGPT（codex）槽位（不混入 DeepSeek Harness，
+#        不触碰本地 ~/.codex/sessions，云端空闲时 1 秒自动回退原厂本地 Codex 监控）。
 # v1.11：Antigravity 多会话/子会话改为聚合虚拟状态机再写入单一 session.v1.jsonl，
 #        解决原厂 MLight 单文件只追踪一个 activeTurn、子会话/并发会话结束时把仍在运行的主会话误切绿灯的问题。
 # v1.10：修复 Claude Code 三处状态灯边界问题：
@@ -16,16 +20,21 @@
 #  - Claude：     ~/.claude/projects/**.jsonl                           → ~/.mlight-claude-mirror/**/session.v1.jsonl（user/assistant标记，内容为"."）
 #  - Antigravity：~/.gemini/antigravity*/brain/**/.system_generated/logs/transcript.jsonl
 #                                                                       → ~/.mlight-dsh-mirror/_antigravity/live/session.v1.jsonl（回合/提问标记）
+#  - Codex 云端： ~/Library/Logs/com.openai.codex/**/codex-desktop-*.log
+#                                                                       → POST http://127.0.0.1:6807/api/agent/state (agent=codex)
 NODE=__NODE_PATH__
 SRC="$HOME/.dsh/sessions";      DST="$HOME/.mlight-dsh-mirror"
 CSRC="$HOME/.claude/projects";  CDST="$HOME/.mlight-claude-mirror"
 ADST="$DST/_antigravity/live";  AMIR="$ADST/session.v1.jsonl"; AST="$ADST/.stamp"; ASTATE="$ADST/.state.json"
+XSRC="$HOME/Library/Logs/com.openai.codex"
+XDST="$DST/_codex_cloud";       XST="$XDST/.stamp"; XSTATE="$XDST/.state.json"
 LOG="$HOME/Library/Logs/灯光桥接/mirror.log"
-mkdir -p "$(dirname "$LOG")" "$DST" "$CDST" "$ADST"
+mkdir -p "$(dirname "$LOG")" "$DST" "$CDST" "$ADST" "$XDST"
+rm -rf "$XDST/live"
 [ -f "$AMIR" ] || printf '{"type":"session","version":4}\n' > "$AMIR"
 # 滑窗时间基准（防缝隙竞态，macOS 兼容）：每轮扫描前把时间戳文件盖到「本轮开始-1秒」，
-# 重复处理由 DSH 序号游标 / Claude 行数游标 / Antigravity 行数游标去重。初值回看1小时以补积压。
-LAST_D=$(date -v-3600S +%s); LAST_C=$(date -v-3600S +%s); LAST_A=$(date -v-3600S +%s)
+# 重复处理由 DSH 序号游标 / Claude 行数游标 / Antigravity 行数游标 / Codex 云端字节游标去重。初值回看1小时以补积压。
+LAST_D=$(date -v-3600S +%s); LAST_C=$(date -v-3600S +%s); LAST_A=$(date -v-3600S +%s); LAST_X=$(date -v-3600S +%s)
 TICK=0
 ST="$DST/.stamp"; CST="$CDST/.stamp"
 log(){ echo "$(date '+%m-%d %H:%M:%S') $*" >> "$LOG"; }
@@ -246,6 +255,136 @@ if(anyRunning){
 if(out.length)fs.appendFileSync(mir,out.join("\n")+"\n");
 fs.writeFileSync(stateFile,JSON.stringify(state));'
 
+# Codex 云端侧（hostId=durable）：按字节增量读取 ~/Library/Logs/com.openai.codex/**/codex-desktop-*.log
+# 跨文件按时间戳排序后聚合云端运行/待确认状态，通过 MLight 官方 POST /api/agent/state 上报到 ChatGPT（codex）槽位
+# （不混入 DeepSeek Harness，不触碰本地 ~/.codex/sessions；云端空闲时 1 秒自动回退原厂本地 Codex 监控）
+XJS='const fs=require("fs"),path=require("path"),http=require("http");
+const stateFile=process.argv[1],appAlive=process.argv[2]==="1",apiUrl=process.argv[3],files=process.argv.slice(4);
+const now=Date.now();
+let state={reportedState:"idle",lastReportMs:0,offsets:{},hosts:{},convs:{},lastReconnectStreamMs:0};
+try{
+  const s=JSON.parse(fs.readFileSync(stateFile,"utf8"));
+  if(s&&typeof s==="object")state=Object.assign(state,s);
+  if(!state.offsets)state.offsets={};
+  if(!state.hosts)state.hosts={};
+  if(!state.convs)state.convs={};
+}catch(e){}
+const entries=[];
+for(const f of files){
+  let st;try{st=fs.statSync(f)}catch(e){continue}
+  const base=path.basename(f);
+  const prev=state.offsets[base];
+  let off=prev&&typeof prev.o==="number"?prev.o:0;
+  const isInit=!prev;
+  if(st.size<off)off=0;
+  if(isInit&&st.size>524288)off=st.size-524288;
+  if(st.size<=off){state.offsets[base]={o:off,t:now};continue}
+  const len=st.size-off;
+  const buf=Buffer.allocUnsafe(len);
+  let fd;try{fd=fs.openSync(f,"r");fs.readSync(fd,buf,0,len,off)}catch(e){continue}finally{if(fd!==undefined)try{fs.closeSync(fd)}catch(e){}}
+  const txt=buf.toString("utf8");
+  const lastNl=txt.lastIndexOf("\n");
+  if(lastNl<0)continue;
+  const complete=txt.slice(0,lastNl+1);
+  state.offsets[base]={o:off+Buffer.byteLength(complete,"utf8"),t:now};
+  for(const line of complete.split("\n")){
+    if(!line)continue;
+    if(line.includes("mcpServerStatus/list")||line.includes("ResizeObserver")||line.includes("Local Work executor"))continue;
+    const tm=line.match(/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)\s/);
+    const ts=tm?Date.parse(tm[1]):now;
+    entries.push({ts:isNaN(ts)?now:ts,line});
+  }
+}
+entries.sort((a,b)=>a.ts-b.ts);
+const getCid=l=>{
+  let m=l.match(/\b(?:conversationId|threadId)=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i);
+  if(m)return m[1];
+  m=l.match(/notificationId=turn-\[[^\]]*"(?:durable|local)","([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i);
+  return m?m[1]:null;
+};
+// 第一遍：识别每个会话属于 durable（云端）还是 local（本地）
+for(const {line} of entries){
+  const cid=getCid(line);if(!cid)continue;
+  if(line.includes("hostId=durable")||line.includes("ccarenv_")||line.includes(",\"durable\",\"")){
+    state.hosts[cid]="durable";
+  }else if(line.includes("hostId=local")||line.includes(",\"local\",\"")){
+    state.hosts[cid]="local";
+  }else if(line.includes("method=turn/addUserMessage")&&state.hosts[cid]!=="local"){
+    state.hosts[cid]="durable";
+  }
+}
+// 第二遍：仅对 durable 云端会话按时间顺序更新状态
+for(const {ts,line} of entries){
+  const rcm=line.match(/websocket_reconnect_marked_threads_needing_resume[^\n]*previousStreamingCount=(\d+)/);
+  if(rcm&&Number(rcm[1])>0){state.lastReconnectStreamMs=ts;continue}
+  const cid=getCid(line);if(!cid)continue;
+  if(state.hosts[cid]!=="durable")continue;
+  let rec=state.convs[cid]||{running:false,waitingAsk:false,lastTsMs:ts};
+  const isTurnStart=
+    (line.includes("method=turn/addUserMessage")&&line.includes("errorCode=null"))||
+    line.includes("Reasoning summary turn-start config resolved")||
+    (line.includes("method=turn/start")&&line.includes("errorCode=null"))||
+    (line.includes("maybe_resume_started")&&(ts-(state.lastReconnectStreamMs||0)>=0)&&(ts-(state.lastReconnectStreamMs||0)<=15000));
+  const isTurnEnd=
+    (line.includes("[desktop-notifications]")&&(line.includes("received turn-complete")||line.includes("kind=turn-complete")))||
+    (line.includes("method=turn/interrupt")&&line.includes("errorCode=null"))||
+    (line.includes("method=thread/archive")&&line.includes("errorCode=null"))||
+    (line.includes("method=thread/delete")&&line.includes("errorCode=null"));
+  const isAsk=
+    line.includes("[desktop-notifications]")&&
+    /(?:kind=(?:permission|approval|question|user-input|elicitation)|received\s+(?:permission|approval|question|user-input|elicitation))/i.test(line);
+  const isAskResolved=line.includes("Sending server response");
+  if(isTurnEnd){
+    rec.running=false;rec.waitingAsk=false;rec.lastTsMs=ts;
+  }else if(isAsk){
+    rec.running=true;rec.waitingAsk=true;rec.lastTsMs=ts;
+  }else if(isTurnStart){
+    rec.running=true;rec.waitingAsk=false;rec.lastTsMs=ts;
+  }else if(isAskResolved&&rec.waitingAsk){
+    rec.waitingAsk=false;rec.lastTsMs=ts;
+  }else if(rec.running&&line.includes("VM lifecycle")){
+    rec.lastTsMs=ts;
+  }
+  state.convs[cid]=rec;
+}
+for(const [cid,rec] of Object.entries(state.convs)){
+  if(!appAlive){rec.running=false;rec.waitingAsk=false;continue}
+  if(rec.running){
+    const limit=rec.waitingAsk?1800000:1200000;
+    if(now-(rec.lastTsMs||0)>limit){rec.running=false;rec.waitingAsk=false}
+  }else if(now-(rec.lastTsMs||0)>14*86400*1000){
+    delete state.convs[cid];delete state.hosts[cid];
+  }
+}
+for(const [k,v] of Object.entries(state.offsets)){
+  if(now-(v&&v.t||0)>3*86400*1000)delete state.offsets[k];
+}
+const activeConvs=Object.values(state.convs).filter(c=>c&&c.running);
+const anyRunning=activeConvs.length>0;
+const anyAsk=activeConvs.some(c=>c.waitingAsk);
+const nextState=anyAsk?"attention":(anyRunning?"running":"idle");
+const needReport=
+  (nextState!=="idle"&&(nextState!==state.reportedState||(now-(state.lastReportMs||0)>=5500)))||
+  (nextState==="idle"&&state.reportedState!=="idle");
+const finish=()=>{fs.writeFileSync(stateFile,JSON.stringify(state))};
+if(needReport&&apiUrl&&apiUrl!=="none"){
+  const detail=nextState==="attention"?"Codex 云端任务正在等待确认":(nextState==="running"?"Codex 云端任务正在运行":"Codex 云端任务已结束");
+  const ttl=nextState==="idle"?1:15;
+  const body=Buffer.from(JSON.stringify({agent:"codex",state:nextState,ttlSeconds:ttl,detail}));
+  const u=new URL(apiUrl);
+  const req=http.request({hostname:u.hostname,port:u.port,path:u.pathname,method:"POST",timeout:2500,headers:{"Content-Type":"application/json","Content-Length":body.length}},res=>{
+    res.resume();
+    if(res.statusCode>=200&&res.statusCode<300){state.reportedState=nextState;state.lastReportMs=now}
+    finish();
+  });
+  req.on("error",()=>{finish()});
+  req.on("timeout",()=>{req.destroy();finish()});
+  req.end(body);
+}else{
+  if(apiUrl==="none"){state.reportedState=nextState;state.lastReportMs=now}
+  finish();
+}'
+
 while :; do
   if [ -d "$SRC" ]; then
     T0=$(date +%s)
@@ -289,6 +428,22 @@ while :; do
     "$NODE" -e "$AJS" "$AMIR" "$ASTATE" 2>>"$LOG" || log "Antigravity超时清理失败"
   fi
   LAST_A=$T2
+  if [ -d "$XSRC" ]; then
+    T3=$(date +%s)
+    touch -t "$(date -r $((LAST_X - 1)) +%Y%m%d%H%M.%S)" "$XST" 2>/dev/null
+    XFILES=()
+    while IFS= read -r f; do
+      [ -n "$f" ] && XFILES+=("$f")
+    done < <(find "$XSRC" -maxdepth 4 -name "codex-desktop-*.log" -newer "$XST" 2>/dev/null)
+    if [ "${#XFILES[@]}" -gt 0 ]; then
+      CALIVE=0; pgrep -x ChatGPT >/dev/null 2>&1 && CALIVE=1
+      "$NODE" -e "$XJS" "$XSTATE" "$CALIVE" "http://127.0.0.1:6807/api/agent/state" "${XFILES[@]}" 2>>"$LOG" || log "Codex云端解析失败"
+    elif [ $((TICK % 3)) -eq 0 ] && [ -f "$XSTATE" ] && grep -qE '"running":true|"reportedState":"(running|attention)"' "$XSTATE" 2>/dev/null; then
+      CALIVE=0; pgrep -x ChatGPT >/dev/null 2>&1 && CALIVE=1
+      "$NODE" -e "$XJS" "$XSTATE" "$CALIVE" "http://127.0.0.1:6807/api/agent/state" 2>>"$LOG" || log "Codex云端状态续期失败"
+    fi
+    LAST_X=$T3
+  fi
   TICK=$((TICK + 1))
   sleep 2
 done

@@ -1,13 +1,15 @@
 #!/bin/bash
 # ============================================================
-# 灯光桥接 · 安装器  v1.5（隐私版 · launchd 常驻 · 可自动装原厂包）
+# 灯光桥接 · 安装器  v1.6（隐私版 · launchd 常驻 · 可自动装原厂包）
 # 作用：让 6807AI状态灯MLight 识别 DeepSeek Harness（DSH，命令行/Web版）、
-#       Claude Code 终端版 与 Antigravity 的运行状态。
-# 隐私原则：DSH/Claude/Antigravity 原文件只读；解压解析全部在内存完成；给状态灯
-#           的镜像里只有「无内容骨架事件」（回合开始/结束、提问/应答
-#           标记），不含任何用户文本、路径、命令、输出。
+#       Claude Code 终端版、Antigravity 与 Codex 云端任务（hostId=durable）的运行状态。
+# 隐私原则：DSH/Claude/Antigravity/Codex 原文件只读；解析全部在内存完成；给状态灯
+#           的镜像与上报里只有无内容状态标记（回合开始/结束、提问/应答标记），不含任何用户正文。
 # 适用：macOS 13+，已安装 6807AI状态灯MLight 1.2.1，已安装 node（带 zstd 支持）
 # 用法：双击本文件（或在终端里 bash 安装.command）
+# v1.6（2026-12-16）：
+#   7) 守护升级 v1.12：新增 Codex 云端/远端容器任务（hostId=durable）监控，通过官方 POST /api/agent/state
+#      上报到页面已有的 ChatGPT（codex）槽位，与 DeepSeek Harness / Antigravity 区分；空闲时自动回退本地 Codex 监控。
 # v1.5（2026-11-30）：
 #   5) 守护升级 v1.9：新增 Antigravity 侧监控（~/.gemini/antigravity*/brain/**/.system_generated/logs/transcript.jsonl），
 #      复用 ~/.mlight-dsh-mirror/_antigravity/live/session.v1.jsonl（两层目录）输出无内容骨架事件。
@@ -84,8 +86,8 @@ if ! "$NODE_BIN" -e 'require("zlib").zstdDecompressSync' 2>/dev/null; then
 fi
 ok "node 可用：$NODE_BIN"
 
-# ---------- 1. 生成灯光桥接.app（会话骨架守护 v1.9） ----------
-say "第1步 生成 $APP_NAME.app（会话骨架守护 v1.9，隐私版）"
+# ---------- 1. 生成灯光桥接.app（会话骨架守护 v1.12） ----------
+say "第1步 生成 $APP_NAME.app（会话骨架守护 v1.12，隐私版）"
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
 # v1.3 老版本走的是「登录项」，升级时顺手清掉
 osascript -e "tell application \"System Events\" to delete login item \"$APP_NAME\"" >/dev/null 2>&1
@@ -104,7 +106,7 @@ cat > "$APP/Contents/Info.plist" <<'PLISTEOF'
   <key>CFBundleIdentifier</key><string>local.dsh.mlight-bridge</string>
   <key>CFBundleExecutable</key><string>dsh-bridge</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.5</string>
+  <key>CFBundleShortVersionString</key><string>1.6</string>
   <key>LSBackgroundOnly</key><true/>
   <key>LSUIElement</key><true/>
 </dict>
@@ -115,7 +117,7 @@ cp "桥接守护/dsh-bridge" "$APP/Contents/MacOS/dsh-bridge"
 sed -i '' "s|__NODE_PATH__|$NODE_BIN|g" "$APP/Contents/MacOS/dsh-bridge"
 chmod +x "$APP/Contents/MacOS/dsh-bridge"
 plutil -lint "$APP/Contents/Info.plist" >/dev/null || { err "Info.plist 生成失败"; exit 1; }
-ok "App 已生成（隐私版守护 v1.9，node 路径：${NODE_BIN}）"
+ok "App 已生成（隐私版守护 v1.12，node 路径：${NODE_BIN}）"
 
 # ---------- 2. 安装 launchd 常驻代理 ----------
 say "第2步 安装 launchd 常驻代理 $LABEL"
