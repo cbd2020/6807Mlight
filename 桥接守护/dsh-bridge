@@ -1,5 +1,8 @@
 #!/bin/bash
-# 灯光桥接 · 会话骨架守护 v1.12（隐私版：DSH + Claude + Antigravity + Codex 云端四侧监控）
+# 灯光桥接 · 会话骨架守护 v1.13（隐私版：DSH + Claude + Antigravity + Codex 云端四侧监控）
+# v1.13：Antigravity 侧新增后台任务（background task）状态追踪：识别 run_command（非 IsDaemon）与 run_workflow
+#        转入后台执行且尚未收到 finished/canceled/server-restart 的任务，保持黄灯呼吸直至后台任务完成；
+#        自动排除 Timer/Cron（schedule）与常驻服务（IsDaemon=true），Daemon 命令仅存截断哈希确保零正文落盘。
 # v1.12：新增 Codex 云端/远端容器任务（hostId=durable）监控：监听 ~/Library/Logs/com.openai.codex/**/codex-desktop-*.log
 #        的回合启动（turn/addUserMessage / turn-start）、中断（turn/interrupt）与桌面通知（turn-complete / 权限提问），
 #        通过 MLight 官方 POST /api/agent/state 上报到页面已有的 ChatGPT（codex）槽位（不混入 DeepSeek Harness，
@@ -136,9 +139,9 @@ if(out.length)fs.appendFileSync(dst,out.join("\n")+"\n");
 state[rel]={n:nextIdx,p:Array.from(pending),a:Array.from(askSet),pm:pm};fs.writeFileSync(stateFile,JSON.stringify(state));
 const st=fs.statSync(src);try{fs.utimesSync(dst,st.atime,st.mtime)}catch(e){}'
 
-# Antigravity 侧：明文按行增量解析 → 聚合全部并发会话/子会话为单一虚拟回合后，
+# Antigravity 侧：明文按行增量解析 → 聚合全部并发会话/子会话及非守护后台任务为单一虚拟回合后，
 # 仅向 _antigravity/live/session.v1.jsonl 输出无内容 turn/提问 骨架（避免 MLight 单文件嵌套回合覆盖）
-AJS='const fs=require("fs"),path=require("path"),os=require("os");
+AJS='const fs=require("fs"),path=require("path"),os=require("os"),crypto=require("crypto");
 const mir=process.argv[1],stateFile=process.argv[2],files=process.argv.slice(3);
 const now=Date.now();
 let state={nextSeq:1,nextTurn:1,virtualTurn:null,virtualAsk:null,convs:{}};
@@ -152,7 +155,7 @@ try{
       let maxT=null,askId=null;
       for(const c of Object.values(state.convs)){
         if(c.activeTurn!==null&&c.activeTurn!==undefined){
-          c.running=true;
+          c.running=true;c.turnRunning=true;
           if(maxT===null||c.activeTurn>maxT)maxT=c.activeTurn;
           delete c.activeTurn;
         }
@@ -169,18 +172,60 @@ if(!fs.existsSync(mir)){
 const out=[];
 const emit=o=>{out.push(JSON.stringify(Object.assign({seq:state.nextSeq++,time:now},o)))};
 const isAsk=tc=>Array.isArray(tc)&&tc.some(t=>t&&/ask.*question|askquestion/i.test(String(t.name||"")));
-const applyLine=(s,o)=>{
-  if(o.type==="USER_INPUT"||o.type==="SYSTEM_MESSAGE"){s.running=true;s.waitingAsk=false;s.pendingTools=0}
-  else if(o.type==="PLANNER_RESPONSE"){
+const hashHead=str=>{
+  const h=String(str||"").replace(/^"|"$/g,"").split(/\r?\n/)[0].trim().slice(0,80);
+  return h?crypto.createHash("sha256").update(h).digest("hex").slice(0,12):"";
+};
+const syncRunning=rec=>{
+  const hasBg=rec.bgTasks&&Object.keys(rec.bgTasks).length>0;
+  rec.running=Boolean(rec.turnRunning||hasBg);
+};
+const applyLine=(s,o,convId,fallbackTs)=>{
+  const c=typeof o.content==="string"?o.content:"";
+  const tsRaw=o.created_at?Date.parse(o.created_at):fallbackTs;
+  const ts=isNaN(tsRaw)?fallbackTs:tsRaw;
+  if(!s.bgTasks)s.bgTasks={};
+  if(!Array.isArray(s.daemonHashes))s.daemonHashes=[];
+  if(o.type==="USER_INPUT"){
+    s.turnRunning=true;s.waitingAsk=false;s.pendingTools=0;s.lastTurnTsMs=ts;
+  }else if(o.type==="SYSTEM_MESSAGE"){
+    if(c.includes("background tasks have been stopped due to server restart")){
+      s.bgTasks={};
+    }
+    const fm=c.match(/content=Task id "([0-9a-f-]+\/task-\d+)"\s+(?:finished|was canceled|was cancelled|failed|stopped)/);
+    if(fm)delete s.bgTasks[fm[1]];
+    const sm=c.match(/sender=([0-9a-f-]+\/task-\d+)\s+[^\n]*Background command is still running/);
+    if(sm&&s.bgTasks[sm[1]])s.bgTasks[sm[1]]=ts;
+    if(!c.includes("background tasks have been stopped due to server restart")){
+      s.turnRunning=true;s.waitingAsk=false;s.pendingTools=0;s.lastTurnTsMs=ts;
+    }
+  }else if(o.type==="PLANNER_RESPONSE"){
     const tc=Array.isArray(o.tool_calls)?o.tool_calls:[];
-    if(tc.length){s.running=true;s.pendingTools=tc.length;s.waitingAsk=isAsk(tc)}
-    else{s.running=false;s.waitingAsk=false;s.pendingTools=0}
+    s.daemonHashes=tc
+      .filter(t=>t&&t.name==="run_command"&&t.args&&String(t.args.IsDaemon)==="true")
+      .map(t=>hashHead(t.args.CommandLine)).filter(Boolean);
+    if(tc.length){s.turnRunning=true;s.pendingTools=tc.length;s.waitingAsk=isAsk(tc);s.lastTurnTsMs=ts}
+    else{s.turnRunning=false;s.waitingAsk=false;s.pendingTools=0}
   }else if(o.type==="GENERIC"){
     if(s.pendingTools>0)s.pendingTools--;
     if(s.pendingTools<=0)s.waitingAsk=false;
+    s.lastTurnTsMs=ts;
+    if(o.status==="RUNNING"){
+      const bm=c.match(/^Created At: [^\n]+\nTool is running as a background task with task id: ([0-9a-f-]+\/task-\d+)\n/);
+      if(bm&&bm[1].startsWith(convId+"/task-")){
+        const isSched=/^Task Description:\s*(?:Timer|Cron):/m.test(c);
+        const dm=c.match(/^Task Description:\s*([^\n]+)/m);
+        const dh=dm?hashHead(dm[1]):"";
+        const isDaemon=Boolean(dh&&s.daemonHashes.includes(dh));
+        if(!isSched&&!isDaemon)s.bgTasks[bm[1]]=ts;
+      }
+    }
+    const km=c.match(/\nTask "([0-9a-f-]+\/task-\d+)" cancelled\b/);
+    if(km&&km[1].startsWith(convId+"/task-"))delete s.bgTasks[km[1]];
   }else if(o.type==="ERROR_MESSAGE"||o.type==="USER_CANCELED"||o.status==="CANCELED"||o.status==="CANCELLED"){
-    s.running=false;s.waitingAsk=false;s.pendingTools=0;
+    s.turnRunning=false;s.waitingAsk=false;s.pendingTools=0;
   }
+  syncRunning(s);
 };
 const touched=new Set();
 for(const src of files){
@@ -188,41 +233,75 @@ for(const src of files){
   const arr=raw.split("\n");if(arr.length&&arr[arr.length-1]==="")arr.pop();
   const m=src.match(/\/(antigravity[^/]*)\/brain\/([^/]+)\/\.system_generated\/logs\/transcript\.jsonl$/);
   if(!m)continue;
-  const key=m[1]+"/"+m[2];
+  const prod=m[1],convId=m[2],key=prod+"/"+convId;
   touched.add(key);
   let rec=state.convs[key];
-  if(!rec||arr.length<rec.processed){
-    const s={running:false,waitingAsk:false,pendingTools:0};
+  if(!rec||arr.length<rec.processed||!("bgTasks" in rec)){
+    const s={turnRunning:false,running:false,waitingAsk:false,pendingTools:0,bgTasks:{},daemonHashes:[],lastTurnTsMs:st.mtimeMs};
     let okLen=arr.length;
     for(let i=0;i<arr.length;i++){
       if(!arr[i])continue;
       let o;try{o=JSON.parse(arr[i])}catch(e){if(i===arr.length-1){okLen=i;break}continue}
-      applyLine(s,o);
+      applyLine(s,o,convId,st.mtimeMs);
     }
-    const fresh=(now-st.mtimeMs<300000);
-    rec={processed:okLen,running:Boolean(s.running&&fresh),waitingAsk:Boolean(s.running&&s.waitingAsk&&fresh),pendingTools:s.pendingTools,lastMtimeMs:st.mtimeMs};
+    const turnFresh=(now-st.mtimeMs<300000);
+    s.turnRunning=Boolean(s.turnRunning&&turnFresh);
+    s.waitingAsk=Boolean(s.turnRunning&&s.waitingAsk);
+    for(const [tid,bts] of Object.entries(s.bgTasks)){
+      const tname=tid.split("/")[1];
+      let latest=bts;
+      if(tname){
+        const lp=path.join(os.homedir(),".gemini",prod,"brain",convId,".system_generated","tasks",tname+".log");
+        try{const lm=fs.statSync(lp).mtimeMs;if(lm>latest)latest=lm}catch(e){}
+      }
+      if(now-latest>3600000)delete s.bgTasks[tid];
+      else s.bgTasks[tid]=latest;
+    }
+    syncRunning(s);
+    rec={processed:okLen,turnRunning:s.turnRunning,running:s.running,waitingAsk:s.waitingAsk,pendingTools:s.pendingTools,bgTasks:s.bgTasks,daemonHashes:s.daemonHashes,lastMtimeMs:st.mtimeMs,lastTurnTsMs:s.lastTurnTsMs};
     state.convs[key]=rec;
   }else{
     rec.lastMtimeMs=st.mtimeMs;
+    if(!("turnRunning" in rec))rec.turnRunning=Boolean(rec.running);
     for(let i=rec.processed;i<arr.length;i++){
       if(!arr[i]){rec.processed=i+1;continue}
       let o;try{o=JSON.parse(arr[i])}catch(e){if(i===arr.length-1)break;rec.processed=i+1;continue}
-      applyLine(rec,o);
+      applyLine(rec,o,convId,st.mtimeMs);
       rec.processed=i+1;
     }
   }
 }
 for(const [k,rec] of Object.entries(state.convs)){
   if(touched.has(k))continue;
-  if(rec.running){
+  if(!("turnRunning" in rec))rec.turnRunning=Boolean(rec.running);
+  if(!rec.bgTasks)rec.bgTasks={};
+  const hasBg=Object.keys(rec.bgTasks).length>0;
+  if(rec.turnRunning||hasBg){
     const parts=k.split("/");
     let mt=rec.lastMtimeMs||0,exists=true;
     if(parts.length===2){
       const p=path.join(os.homedir(),".gemini",parts[0],"brain",parts[1],".system_generated","logs","transcript.jsonl");
       try{mt=fs.statSync(p).mtimeMs;rec.lastMtimeMs=mt}catch(e){exists=false}
     }
-    const limit=rec.waitingAsk?1800000:600000;
-    if(!exists||(now-mt>limit)){rec.running=false;rec.waitingAsk=false;rec.pendingTools=0}
+    if(!exists){
+      rec.turnRunning=false;rec.waitingAsk=false;rec.pendingTools=0;rec.bgTasks={};
+    }else{
+      if(rec.turnRunning){
+        const limit=rec.waitingAsk?1800000:600000;
+        if(now-mt>limit){rec.turnRunning=false;rec.waitingAsk=false;rec.pendingTools=0}
+      }
+      for(const [tid,bts] of Object.entries(rec.bgTasks)){
+        const tname=tid.split("/")[1];
+        let latest=bts;
+        if(parts.length===2&&tname){
+          const lp=path.join(os.homedir(),".gemini",parts[0],"brain",parts[1],".system_generated","tasks",tname+".log");
+          try{const lm=fs.statSync(lp).mtimeMs;if(lm>latest)latest=lm}catch(e){}
+        }
+        rec.bgTasks[tid]=latest;
+        if(now-latest>3600000)delete rec.bgTasks[tid];
+      }
+    }
+    syncRunning(rec);
   }else if(now-(rec.lastMtimeMs||0)>14*86400*1000){
     delete state.convs[k];
   }

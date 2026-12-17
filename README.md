@@ -6,13 +6,13 @@
 
 | 文件/目录 | 作用 |
 |---|---|
-| `安装.command` | 双击安装（唯一需要做的事），v1.6 |
-| `自检.command` | 双击体检，哪环坏了告诉你怎么修，v1.6 |
+| `安装.command` | 双击安装（唯一需要做的事），v1.6.1 |
+| `自检.command` | 双击体检，哪环坏了告诉你怎么修，v1.6.1 |
 | `卸载.command` | 双击卸载，只删本包装的东西，不动状态灯本体 |
 | `灯光实验台.command` | 直接对灯发串口命令当场看效果（测试固件用） |
 | `原厂原始包/6807AI状态灯MLight-（macOS版）-1.2.1/` | **厂商原厂安装镜像**（dmg + 官方安装说明.txt），未做任何改动 |
 | `原厂原始包/6807AI状态MLight-（macOS版）-1.2.1.zip` | 厂商原厂分发包原件（与左侧文件夹内容逐字节一致，仅作存档备份） |
-| `桥接守护/dsh-bridge` | 会话骨架守护 v1.12 源码（安装器部署它，只替换 node 路径占位符） |
+| `桥接守护/dsh-bridge` | 会话骨架守护 v1.13 源码（安装器部署它，只替换 node 路径占位符） |
 | `桥接守护/local.mlight.dsh-bridge.plist` | launchd 常驻配置模板（KeepAlive，崩溃自动拉起） |
 | `固件源码/seven7.ino` | 状态灯七色固件源码（RP2040 Zero + 3×WS2812B） |
 | `固件源码/七色固件v1.uf2` | 编译好的固件（拖入刷写） |
@@ -122,6 +122,7 @@ DSH（~/.dsh/sessions）、Claude（~/.claude/projects）、Antigravity（~/.gem
 
 ## 版本历史
 
+- **v1.6.1（2026-12-17）**：守护升级 v1.13，Antigravity 新增**非守护后台任务（background task）**状态追踪：耗时命令转入后台运行且模型结束当前回合等待唤醒期间，状态灯持续保持黄灯呼吸，直至收到任务完成/取消/重启通知后回绿（自动排除 `IsDaemon=true` 常驻服务与 `schedule` 定时器/Cron，并结合任务日志 `mtime` 做 60 分钟静默防卡灯兜底）。
 - **v1.6（2026-12-16）**：守护升级 v1.12，新增 **Codex 云端任务（`hostId=durable`）** 监控：按字节增量解析 `~/Library/Logs/com.openai.codex/**/codex-desktop-*.log`，跨文件按时间排序后通过 MLight 官方 `POST /api/agent/state` 上报至页面已有的 **ChatGPT（`codex`）** 槽位（与 DeepSeek Harness 区分，空闲时 1 秒自动回退本地 Codex 监控）；同步更新 `安装.command` 与 `自检.command`。
 - **v1.5.2（2026-12-03）**：守护升级 v1.11，Antigravity 多会话与子代理改为聚合单一虚拟状态机（`virtualTurn`），修复子会话/并发会话结束时原厂 MLight 单文件 `activeTurn` 被清空导致仍在运行的主会话误变绿灯的问题；同步更新 `自检.command` 活跃会话统计。
 - **v1.5.1（2026-12-01）**：守护升级 v1.10，完善 Claude Code 三处灯态边界：修复工具返回后长思考期（如 `--effort max`）误回绿灯；支持 `--dangerously-skip-permissions` 下 `AskUserQuestion` / `ExitPlanMode` 正常亮红灯；过滤 `/clear` 等本地斜杠命令与 `isMeta` 记录并增加 `turn_duration` / `Esc` 中断兜底防止卡黄灯。

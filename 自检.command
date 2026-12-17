@@ -73,8 +73,9 @@ try:
     s=json.load(open(sys.argv[1]))
     convs=s.get("convs",{})
     active=sum(1 for c in convs.values() if c.get("running") or c.get("activeTurn") is not None)
+    bg=sum(len(c.get("bgTasks") or {}) for c in convs.values())
     seq=s.get("nextSeq",1)-1
-    print(f"已追踪 {len(convs)} 个会话，当前活跃 {active} 个，seq={seq}")
+    print(f"已追踪 {len(convs)} 个会话，当前活跃 {active} 个（含后台任务 {bg} 个），seq={seq}")
 except Exception:
     print("状态文件可读")
 ' "$AS" 2>/dev/null)
